@@ -15,23 +15,15 @@ pnpm build
 pnpm develop
 ----
 
-[NOTE]
-====
-The build was failing with ExplorerKit error of 
+== How it works
 
-[source]
-----
-ERROR in ./node_modules/.pnpm/@solanafm+utils@0.3.0/node_modules/@solanafm/utils/dist/index.mjs 1:9663-9705
-Module not found: Error: Can't resolve 'dayjs/plugin/relativeTime' in 'solana-tx/node_modules/.pnpm/@solanafm+utils@0.3.0/node_modules/@solanafm/utils/dist'
-Did you mean 'relativeTime.js'?
-BREAKING CHANGE: The request 'dayjs/plugin/relativeTime' failed to resolve only because it was resolved as fully specified
-(probably because the origin is strict EcmaScript Module, e. g. a module with javascript mimetype, a '*.mjs' file, or a '*.js' file where the package.json contains '"type": "module"').
-The extension in the request is mandatory for it to be fully specified.
-Add the extension to the request.
-resolve 'dayjs/plugin/relativeTime' in 'solana-tx/node_modules/.pnpm/@solanafm+utils@0.3.0/node_modules/@solanafm/utils/dist'
-  Parsed request is a module
-----
-
-Which I have no much mood to investigate about. I just add a `pnpm _hack` to copy files and moving on.
-
-====
+* Transactions are decoded with https://github.com/anza-xyz/kit[`@solana/kit`]:
+  legacy, v0 (address lookup tables resolved) and v1 (SIMD-0385, its transaction config is shown).
+  Input can be a transaction signature (loaded from the cluster), a base64/base58 transaction or message,
+  or a base64 SPL Governance instruction.
+* Native programs (system, compute budget, token, token-2022, associated token, stake,
+  address lookup table, upgradeable loader, memo) are parsed by the `@solana-program/*` clients.
+* Other programs are parsed by https://github.com/codama-idl/codama[Codama] `@codama/dynamic-parsers`
+  from the IDL published on chain (Anchor `anchor:idl` account or Program Metadata `idl` seed;
+  Anchor or Codama format). Anchor `emit_cpi!` events in inner instructions are decoded too.
+* The event page parses `Program data:` log lines with the same IDL.

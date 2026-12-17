@@ -1,105 +1,115 @@
-/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-member-access, no-param-reassign, sonarjs/no-duplicate-string, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-call */
+/* eslint-disable no-param-reassign, sonarjs/no-duplicate-string */
 
-import { decodeIdlAccount } from '@coral-xyz/anchor/dist/cjs/idl'
-import { utf8 } from '@coral-xyz/anchor/dist/cjs/utils/bytes'
 import {
-  compiledInstructionToInstruction,
-  parseTransactionAccounts,
-} from '@debridge-finance/solana-transaction-parser'
+  AccountRole,
+  address,
+  appendTransactionMessageInstructions,
+  compileTransaction,
+  compileTransactionMessage,
+  createSolanaRpc,
+  createTransactionMessage,
+  decompileTransactionMessage,
+  decompileTransactionMessageFetchingLookupTables,
+  getBase58Decoder,
+  getBase58Encoder,
+  getBase64Decoder,
+  getBase64EncodedWireTransaction,
+  getBase64Encoder,
+  getCompiledTransactionMessageDecoder,
+  getCompiledTransactionMessageEncoder,
+  getTransactionDecoder,
+  pipe,
+  setTransactionMessageFeePayer,
+  setTransactionMessageLifetimeUsingBlockhash,
+  signature,
+} from '@solana/kit'
+import YAML from 'yaml'
+
+import {
+  ANCHOR_EVENT_IX_TAG,
+  getRootNode,
+  parseEvent,
+  parseOneInstruction,
+} from './parsers'
+import { getProgramInfos, programInfoRpc } from './programInfo'
 import {
   getInstructionDataFromBase64,
   serializeInstructionToBase64,
-} from '@solana/spl-governance'
-import {
-  Connection,
-  Keypair,
-  MessageV0,
-  PublicKey,
-  Transaction,
-  TransactionInstruction,
+  toInstruction,
+} from './splGov'
+
+import type { IdlCache, ParsableInstruction } from './parsers'
+import type { ProgramInfo, ProgramInfoRpc } from './programInfo'
+import type {
+  AccountMeta,
+  Address,
+  AddressesByLookupTableAddress,
+  Blockhash,
+  CompiledTransactionMessage,
+  CompiledTransactionMessageWithLifetime,
+  Instruction,
+  ReadonlyUint8Array,
   TransactionMessage,
-  VersionedMessage,
-  VersionedTransaction,
-} from '@solana/web3.js'
-import {
-  SolanaFMParser,
-  checkIfInstructionParser,
-  checkIfEventParser,
-  ParserType,
-} from '@solanafm/explorer-kit'
-import { addIdlToMap, getProgramIdl } from '@solanafm/explorer-kit-idls'
-import base64 from 'base64-js'
-import BN from 'bn.js'
-import base58 from 'bs58'
-import { inflate } from 'pako'
-import YAML from 'yaml'
-
-import splGovernanceIdl from './idl/gov.json'
-import {
-  decodeProgramMetadata,
-  getProgramInfos,
-  programMetadataAddress,
-} from './programInfo'
-
-import type { ProgramInfo } from './programInfo'
-import type { InstructionData } from '@solana/spl-governance'
-import type { CompiledInnerInstruction } from '@solana/web3.js'
-import type { ParserOutput } from '@solanafm/explorer-kit'
-import type { IdlItem } from '@solanafm/explorer-kit-idls'
+  V1TransactionConfig,
+} from '@solana/kit'
 
 const COMMITMENT = 'confirmed'
 const PROGRAM_INFO_LOADING = 'loading...'
 const PROGRAM_INFO_UNAVAILABLE = 'not available (see browser console)'
 const PROGRAM_INFO_DEADLINE_MS = 4000
 
-// Local IDL registry for programs not covered by Explorer Kit's API
-const LOCAL_IDL_REGISTRY: Map<string, any> = new Map([
-  ['GovER5Lthms3bLBqWub97yVrMmEogzX7xNjdXpPPCVZw', splGovernanceIdl],
-  ['GovMaiHfpVPw8BAM1mbdzgmSZYDw2tdP32J2fapoQoYs', splGovernanceIdl],
-])
+type SolanaRpc = ReturnType<typeof createSolanaRpc>
 
-type TransactionType = 'legacy' | 'versioned' | 'from-chain' | 'splgov'
+type CompiledMessage = CompiledTransactionMessage &
+  CompiledTransactionMessageWithLifetime
+
+type LatestBlockhash = { blockhash: Blockhash; lastValidBlockHeight: bigint }
+
+type TransactionType = 'legacy' | 'v0' | 'v1' | 'from-chain' | 'splgov'
 
 type InnerInstructionGroup = {
   index: number // parent instruction index (0-based)
-  instructions: TransactionInstruction[]
+  instructions: ParsableInstruction[]
 }
 
 type TransactionContext = {
-  txData: any
+  txData: unknown
   type: TransactionType
-  instructions: TransactionInstruction[]
-  connection: Connection
+  instructions: ParsableInstruction[]
+  rpc: SolanaRpc
+  config?: V1TransactionConfig
+  // instructions keeping their lookup table accounts, so a re-built v0 message stays small
+  lookupInstructions?: readonly Instruction[]
   innerInstructions?: InnerInstructionGroup[]
-  logMessages?: string[]
+  logMessages?: readonly string[]
 }
 
-type EventContext = {
-  programId: string
-  data: string
-  idl: IdlItem | null
-}
+type DecodedTransaction = Omit<TransactionContext, 'rpc'>
 
-type IdlCache = Map<string, Promise<IdlItem | null>>
-
-type ExplorerKitData = {
+type ParsedData = {
   programId: string
   program?: ProgramInfo | string
   name: string | undefined
-  data: any
+  data: unknown
+  accounts?: Record<string, string>
 }
 
-type ExplorerKitTransactionData = ExplorerKitData & {
+type ParsedTransactionData = ParsedData & {
   ixNumber: number
-  innerInstructions?: ExplorerKitData[]
+  innerInstructions?: ParsedData[]
 }
 
 // A random account (found randomly as a first such account via clicking in explorer)
 // owned by System Program that exists on all three networks (devnet, testnet, mainnet)
 // We need an account to exists to not getting 'Simulation Failure:AccountNotFound'
-export const RANDOM_FEE_PAYER = new PublicKey(
+export const RANDOM_FEE_PAYER = address(
   '2z9vpFpzn12nTrw3YUQBipBA2kSSc876Hy6KoeforKcf',
 )
+
+const base58Bytes = getBase58Encoder()
+const base58String = getBase58Decoder()
+const base64Bytes = getBase64Encoder()
+const base64String = getBase64Decoder()
 
 export const MESSAGE_HTML_ELEMENT_ID = 'messageInput'
 export const MESSAGE_URL_NAME = 'message'
@@ -264,32 +274,38 @@ export async function deserializeEvent(document: Document) {
 
 // --------------- ALL WORK METHODS ----------------
 
-async function parseAndDeserializeTransaction(
-  data: string,
-  cluster: string,
-  onProgress: (output: string) => void,
-): Promise<string> {
-  let parsedData: TransactionContext | undefined = undefined
-  if (!data || data.trim() === '') {
-    return doLogError('<b style="color:red;">Transaction data is empty</b>')
-  }
-
-  let connection: Connection | undefined = undefined
+function createRpc(cluster: string): SolanaRpc | string {
   try {
-    connection = new Connection(cluster, COMMITMENT)
+    return createSolanaRpc(cluster)
   } catch (e) {
     return doLogError(
       'Failed to connect to cluster: ' + cluster,
       (e as Error).message,
     )
   }
+}
+
+async function parseAndDeserializeTransaction(
+  data: string,
+  cluster: string,
+  onProgress: (output: string) => void,
+): Promise<string> {
+  let parsedData: DecodedTransaction | undefined = undefined
+  if (!data || data.trim() === '') {
+    return doLogError('<b style="color:red;">Transaction data is empty</b>')
+  }
+
+  const rpc = createRpc(cluster)
+  if (typeof rpc === 'string') {
+    return rpc
+  }
 
   // Let's check if the input string is URI encoded, if so then decode it
-  data = decodeIfUriEncoded(data)
+  data = decodeIfUriEncoded(data).trim()
 
   // --- Is it base58 data, maybe a transaction signature?
   {
-    let decoded: Buffer | undefined
+    let decoded: Uint8Array | undefined
     try {
       decoded = decode58(data)
       console.log('Decoded base58 length: ' + decoded.length)
@@ -299,36 +315,7 @@ async function parseAndDeserializeTransaction(
     if (decoded) {
       try {
         if (decoded.length === 64) {
-          const transactionResponse = await connection.getTransaction(data, {
-            commitment: COMMITMENT,
-            maxSupportedTransactionVersion: 1,
-          })
-          if (transactionResponse) {
-            const msg = transactionResponse.transaction.message
-            const accountsMeta = parseTransactionAccounts(
-              msg,
-              transactionResponse.meta?.loadedAddresses,
-            )
-            const instructions = msg.compiledInstructions.map(ix =>
-              compiledInstructionToInstruction(ix, accountsMeta),
-            )
-            const innerInstructions = (
-              transactionResponse.meta?.innerInstructions ?? []
-            ).map((group: CompiledInnerInstruction): InnerInstructionGroup => ({
-              index: group.index,
-              instructions: group.instructions.map(ix =>
-                compiledInstructionToInstruction(ix, accountsMeta),
-              ),
-            }))
-            parsedData = {
-              txData: msg,
-              type: 'from-chain',
-              instructions,
-              connection,
-              innerInstructions,
-              logMessages: transactionResponse.meta?.logMessages ?? undefined,
-            }
-          }
+          parsedData = await loadTransactionFromChain(rpc, data)
         }
       } catch (e) {
         console.log(
@@ -339,11 +326,7 @@ async function parseAndDeserializeTransaction(
       try {
         if (!parsedData || !parsedData.instructions.length) {
           // maybe the base58 input is directly the transaction message
-          const decodedInstructions = await decodeIfTransaction(
-            decoded,
-            connection,
-          )
-          parsedData = { ...decodedInstructions, connection }
+          parsedData = await decodeIfTransaction(decoded, rpc)
         }
       } catch (e) {
         console.log(
@@ -357,10 +340,9 @@ async function parseAndDeserializeTransaction(
   // --- Is it base64 transaction data?
   if (!parsedData || !parsedData.instructions.length) {
     try {
-      const decoded: Buffer = decode64(data)
+      const decoded = decode64(data)
       console.log('Decoded base64 length: ' + decoded.length)
-      const decodedInstructions = await decodeIfTransaction(decoded, connection)
-      parsedData = { ...decodedInstructions, connection }
+      parsedData = await decodeIfTransaction(decoded, rpc)
     } catch (e) {
       console.log(
         'Failed deserialize base64 transaction message: ' +
@@ -372,15 +354,13 @@ async function parseAndDeserializeTransaction(
   // --- Is it borsh SPL Gov multisig transaction data?
   if (!parsedData || !parsedData.instructions.length) {
     try {
-      const decoded: InstructionData = getInstructionDataFromBase64(data)
+      const decoded = getInstructionDataFromBase64(data)
       parsedData = {
         txData: decoded,
         type: 'splgov',
-        instructions: [toTransactionInstruction(decoded)],
-        connection,
+        instructions: [toInstruction(decoded)],
       }
     } catch (e) {
-      console.error(e)
       console.log(
         'Failed deserialize spl gov transaction: ' + (e as Error).message,
       )
@@ -390,19 +370,19 @@ async function parseAndDeserializeTransaction(
   if (!parsedData) {
     return (
       '<b style="color:red;">Failed to deserialize provided data</b>' +
-      `<p style='margin-left: 30px;'><code>${data}</code></p>`
+      `<p style='margin-left: 30px;'><code>${escapeHtml(data)}</code></p>`
     )
-  } else {
-    try {
-      return await doLogTransactionContext(parsedData, onProgress)
-    } catch (e) {
-      console.error(e)
-      console.error(YAML.stringify(parsedData.txData, replacer).trimEnd())
-      return doLogError(
-        'Failed to process deserialized transaction data.',
-        (e as Error).message,
-      )
-    }
+  }
+  const context: TransactionContext = { ...parsedData, rpc }
+  try {
+    return await doLogTransactionContext(context, onProgress)
+  } catch (e) {
+    console.error(e)
+    console.error(toYaml(context.txData))
+    return doLogError(
+      'Failed to process deserialized transaction data.',
+      (e as Error).message,
+    )
   }
 }
 
@@ -418,31 +398,21 @@ async function parseAndDeserializeEvent(
       `Internal error: '${PROGRAM_ID_HTML_ELEMENT_ID}' element not found`,
     )
   }
-  const programId = programIdInput.value
-  if (!programId || programId.trim() === '') {
+  const programId = programIdInput.value.trim()
+  if (!programId) {
     return doLogError('Program ID is required')
   }
 
-  let connection: Connection | undefined = undefined
-  try {
-    connection = new Connection(cluster, COMMITMENT)
-  } catch (e) {
-    return doLogError(
-      'Failed to connect to cluster: ' + cluster,
-      (e as Error).message,
-    )
+  const rpc = createRpc(cluster)
+  if (typeof rpc === 'string') {
+    return rpc
   }
 
-  const idl = await loadIdl(
-    connection,
-    programId,
-    await getSlotOrDefault(connection),
-  )
-  const parsedLines: ExplorerKitData[] = []
+  const root = await getRootNode(new Map(), rpc, programId)
+  const parsedLines: ParsedData[] = []
   for (let line of data.split('\n')) {
     line = line.trim()
-    if (!line || line === '') {
-      // empty line - skip
+    if (!line) {
       continue
     }
     const programDataIndex = line.indexOf('Program data:')
@@ -453,21 +423,15 @@ async function parseAndDeserializeEvent(
     if (programDataIndex >= 0) {
       line = line.substring(programDataIndex + 'Program data:'.length).trim()
     }
-    let explorerKitParsed: ExplorerKitData | undefined
+    let parsed: { name: string | undefined; data: unknown } | undefined
     try {
-      console.log(
-        `Parsing event data with Explorer Kit for program: ${programId}`,
-      )
-      explorerKitParsed = parseEventByExplorerKit({
-        data: line,
-        idl,
-        programId,
-      })
+      console.log(`Parsing event data with Codama for program: ${programId}`)
+      parsed = parseEvent(root, decode64(line))
     } catch (e) {
-      console.error('Failed to parse event data with Explorer Kit', e)
+      console.error('Failed to parse event data', e)
     }
 
-    if (explorerKitParsed?.name === undefined) {
+    if (parsed?.name === undefined) {
       const cpiEvent = parseAsTransactionCpiData(line)
       console.log(
         "Failed to get parsed event, let's check if the data could be Anchor CPI event",
@@ -475,23 +439,19 @@ async function parseAndDeserializeEvent(
         cpiEvent,
       )
       if (cpiEvent) {
-        explorerKitParsed = parseEventByExplorerKit({
-          data: cpiEvent,
-          idl,
-          programId,
-        })
+        try {
+          parsed = parseEvent(root, cpiEvent)
+        } catch (e) {
+          console.error('Failed to parse Anchor CPI event data', e)
+        }
       }
     }
 
-    const parsed = explorerKitParsed ?? {
-      name: undefined,
-      data: 'Failed to load and parse',
-    }
     parsedLines.push({
       programId,
       program: PROGRAM_INFO_LOADING,
-      name: parsed.name,
-      data: parsed.data,
+      name: parsed?.name,
+      data: parsed?.data ?? 'Failed to load and parse',
     })
   }
 
@@ -499,14 +459,11 @@ async function parseAndDeserializeEvent(
     '<h4>Parsed:</h4>' +
     parsedLines
       .map(
-        parsed =>
-          '<p><pre><code>' +
-          escapeHtml(YAML.stringify(parsed, replacer).trimEnd()) +
-          '</code></pre></p>',
+        parsed => '<p><pre><code>' + toYamlHtml(parsed) + '</code></pre></p>',
       )
       .join('')
   onProgress(render())
-  await attachProgramInfo(parsedLines, connection)
+  await attachProgramInfo(parsedLines, programInfoRpc(rpc))
   return render()
 }
 
@@ -515,11 +472,11 @@ async function parseAndDeserializeEvent(
  * Expected data format (just strange format of juggling with base64 and base58):
  *  < cpi event discriminator | event name discriminator | event data >
  * If matches cpi event discriminator
- * < event name | event data> base64 formatted is returned
+ * < event name | event data> bytes are returned
  * otherwise null is returned.
  */
-function parseAsTransactionCpiData(log: string): string | null {
-  let encodedLog: Buffer
+function parseAsTransactionCpiData(log: string): Uint8Array | null {
+  let encodedLog: Uint8Array
   try {
     // verification if log is transaction cpi data encoded with base58
     encodedLog = decode58(log)
@@ -534,17 +491,11 @@ function parseAsTransactionCpiData(log: string): string | null {
       return null
     }
   }
-
-  const eventIxTag: bigint = BigInt('0x1d9acb512ea545e4')
-  const eventIxBuffer = Buffer.alloc(8)
-  eventIxBuffer.writeBigInt64LE(eventIxTag, 0)
-  const disc = encodedLog.subarray(0, 8)
-  if (disc.equals(eventIxBuffer)) {
-    // after CPI tag data follows in format of standard event
-    return base64.fromByteArray(encodedLog.subarray(8))
-  } else {
-    return null
-  }
+  const isCpiEvent =
+    encodedLog.length > ANCHOR_EVENT_IX_TAG.length &&
+    ANCHOR_EVENT_IX_TAG.every((byte, i) => encodedLog[i] === byte)
+  // after CPI tag data follows in format of standard event
+  return isCpiEvent ? encodedLog.subarray(ANCHOR_EVENT_IX_TAG.length) : null
 }
 
 function decodeIfUriEncoded(str: string): string {
@@ -555,57 +506,201 @@ function decodeIfUriEncoded(str: string): string {
   return str
 }
 
-const MESSAGE_DECODERS: [string, (data: Buffer) => VersionedMessage][] = [
-  ['transaction', data => VersionedTransaction.deserialize(data).message],
-  ['transaction message', data => VersionedMessage.deserialize(data)],
+function withoutLookupTables(ix: Instruction): ParsableInstruction {
+  return {
+    programAddress: ix.programAddress,
+    accounts: (ix.accounts ?? []).map(({ address, role }) => ({
+      address,
+      role,
+    })),
+    data: ix.data ?? new Uint8Array(),
+  }
+}
+
+function toDecodedTransaction(
+  compiled: CompiledMessage,
+  message: TransactionMessage,
+  type: TransactionType,
+): DecodedTransaction {
+  return {
+    txData: compiled,
+    type,
+    config: message.version === 1 ? message.config : undefined,
+    instructions: message.instructions.map(withoutLookupTables),
+    lookupInstructions: message.instructions,
+  }
+}
+
+/**
+ * Decodes the whole input, failing on trailing bytes, so other formats get their turn.
+ */
+function decodeExactly<T>(
+  decoder: {
+    read: (bytes: ReadonlyUint8Array, offset: number) => [T, number]
+  },
+  bytes: ReadonlyUint8Array,
+): T {
+  const [value, offset] = decoder.read(bytes, 0)
+  if (offset !== bytes.length) {
+    throw new Error(`${bytes.length - offset} trailing bytes`)
+  }
+  return value
+}
+
+const MESSAGE_DECODERS: [string, (data: Uint8Array) => CompiledMessage][] = [
+  [
+    'transaction',
+    data =>
+      decodeExactly(
+        getCompiledTransactionMessageDecoder(),
+        decodeExactly(getTransactionDecoder(), data).messageBytes,
+      ),
+  ],
+  [
+    'transaction message',
+    data => decodeExactly(getCompiledTransactionMessageDecoder(), data),
+  ],
 ]
 
 async function decodeIfTransaction(
-  data: Buffer,
-  connection: Connection,
-): Promise<{
-  type: TransactionType
-  txData: VersionedMessage
-  instructions: TransactionInstruction[]
-}> {
+  data: Uint8Array,
+  rpc: SolanaRpc,
+): Promise<DecodedTransaction> {
   for (const [kind, decode] of MESSAGE_DECODERS) {
-    let vMsg: VersionedMessage
+    let compiled: CompiledMessage
     try {
-      vMsg = decode(data)
+      compiled = decode(data)
     } catch (e) {
       console.log(`Not a ${kind}: ` + (e as Error).message)
       continue
     }
-    if (vMsg.compiledInstructions.length === 0) {
+    const message = await decompileTransactionMessageFetchingLookupTables(
+      compiled,
+      rpc,
+    )
+    if (message.instructions.length === 0) {
       console.log(`No instructions found in ${kind}`)
       continue
     }
-    return {
-      type: vMsg.version === 'legacy' ? 'legacy' : 'versioned',
-      txData: vMsg,
-      instructions: await decompileVersionedMessage(vMsg, connection),
-    }
+    return toDecodedTransaction(
+      compiled,
+      message,
+      message.version === 'legacy' ? 'legacy' : `v${message.version}`,
+    )
   }
   throw new Error('Data is not a valid transaction message')
 }
 
-async function decompileVersionedMessage(
-  vMsg: VersionedMessage,
-  connection: Connection,
-): Promise<TransactionInstruction[]> {
-  const addressLookupTableAccounts = await Promise.all(
-    vMsg.addressTableLookups.map(async ({ accountKey }) => {
-      const { value } = await connection.getAddressLookupTable(accountKey)
-      if (!value) {
-        throw new Error(
-          `Address lookup table ${accountKey.toBase58()} not found at ${connection.rpcEndpoint}`,
-        )
-      }
-      return value
+type LoadedAddresses = {
+  readonly writable: readonly Address[]
+  readonly readonly: readonly Address[]
+}
+
+/**
+ * Lookup table contents rebuilt from the addresses the transaction loaded, as the tables
+ * may have changed or been closed since.
+ */
+function lookupTablesFromLoaded(
+  compiled: CompiledMessage,
+  loaded: LoadedAddresses,
+): AddressesByLookupTableAddress {
+  const tables: AddressesByLookupTableAddress = {}
+  if (compiled.version !== 0) {
+    return tables
+  }
+  let writable = 0
+  let readonly = 0
+  for (const lookup of compiled.addressTableLookups ?? []) {
+    const table: Address[] = (tables[lookup.lookupTableAddress] ??= [])
+    for (const index of lookup.writableIndexes) {
+      table[index] = loaded.writable[writable++]
+    }
+    for (const index of lookup.readonlyIndexes) {
+      table[index] = loaded.readonly[readonly++]
+    }
+  }
+  return tables
+}
+
+/**
+ * Account list the compiled instructions index into: static accounts, then loaded writable and readonly.
+ */
+function transactionAccounts(
+  compiled: CompiledMessage,
+  loaded: LoadedAddresses,
+): AccountMeta[] {
+  const {
+    numSignerAccounts,
+    numReadonlySignerAccounts,
+    numReadonlyNonSignerAccounts,
+  } = compiled.header
+  const count = compiled.staticAccounts.length
+  const staticAccounts = compiled.staticAccounts.map((address, i) => {
+    const signer = i < numSignerAccounts
+    const writable = signer
+      ? i < numSignerAccounts - numReadonlySignerAccounts
+      : i < count - numReadonlyNonSignerAccounts
+    const role = signer
+      ? writable
+        ? AccountRole.WRITABLE_SIGNER
+        : AccountRole.READONLY_SIGNER
+      : writable
+        ? AccountRole.WRITABLE
+        : AccountRole.READONLY
+    return { address, role }
+  })
+  return [
+    ...staticAccounts,
+    ...loaded.writable.map(address => ({
+      address,
+      role: AccountRole.WRITABLE,
+    })),
+    ...loaded.readonly.map(address => ({
+      address,
+      role: AccountRole.READONLY,
+    })),
+  ]
+}
+
+async function loadTransactionFromChain(
+  rpc: SolanaRpc,
+  txSignature: string,
+): Promise<DecodedTransaction | undefined> {
+  const response = await rpc
+    .getTransaction(signature(txSignature), {
+      commitment: COMMITMENT,
+      encoding: 'base64',
+      maxSupportedTransactionVersion: 1,
+    })
+    .send()
+  if (!response) {
+    return undefined
+  }
+  const [compiled] = MESSAGE_DECODERS.map(([, decode]) => decode)
+  const message = compiled(decode64(response.transaction[0]))
+  const loaded = response.meta?.loadedAddresses ?? {
+    writable: [],
+    readonly: [],
+  }
+  const decompiled = decompileTransactionMessage(message, {
+    addressesByLookupTableAddress: lookupTablesFromLoaded(message, loaded),
+  })
+  const accounts = transactionAccounts(message, loaded)
+  const innerInstructions = (response.meta?.innerInstructions ?? []).map(
+    (group): InnerInstructionGroup => ({
+      index: group.index,
+      instructions: group.instructions.map(ix => ({
+        programAddress: accounts[ix.programIdIndex].address,
+        accounts: ix.accounts.map(i => accounts[i]),
+        data: base58Bytes.encode(ix.data),
+      })),
     }),
   )
-  return TransactionMessage.decompile(vMsg, { addressLookupTableAccounts })
-    .instructions
+  return {
+    ...toDecodedTransaction(message, decompiled, 'from-chain'),
+    innerInstructions,
+    logMessages: response.meta?.logMessages ?? undefined,
+  }
 }
 
 function escapeHtml(text: string): string {
@@ -615,33 +710,74 @@ function escapeHtml(text: string): string {
     .replaceAll('>', '&gt;')
 }
 
-function doLogError(message: string, whatever?: any): string {
+function doLogError(message: string, whatever?: string): string {
   let errOutput = '<b style="color:red;">' + message + '</b>'
   if (whatever) {
-    errOutput += `<p style='margin-left: 30px;'><code>${whatever}</code></p>`
+    errOutput += `<p style='margin-left: 30px;'><code>${escapeHtml(whatever)}</code></p>`
   }
   return errOutput
 }
 
+function toYaml(value: unknown): string {
+  return YAML.stringify(value, replacer, {
+    aliasDuplicateObjects: false,
+  }).trimEnd()
+}
+
+function toYamlHtml(value: unknown): string {
+  return escapeHtml(toYaml(value))
+}
+
+function buildLegacyMessage(
+  instructions: ParsableInstruction[],
+  latestBlockhash: LatestBlockhash,
+) {
+  return pipe(
+    createTransactionMessage({ version: 'legacy' }),
+    m => setTransactionMessageFeePayer(RANDOM_FEE_PAYER, m),
+    m => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+    m => appendTransactionMessageInstructions(instructions, m),
+  )
+}
+
+function buildV0Message(
+  instructions: readonly Instruction[],
+  latestBlockhash: LatestBlockhash,
+) {
+  return pipe(
+    createTransactionMessage({ version: 0 }),
+    m => setTransactionMessageFeePayer(RANDOM_FEE_PAYER, m),
+    m => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+    m => appendTransactionMessageInstructions(instructions, m),
+  )
+}
+
 async function simulateForContext(
   context: TransactionContext,
-): Promise<{ logMessages?: string[] }> {
+  latestBlockhash: LatestBlockhash,
+): Promise<readonly string[] | undefined> {
   try {
-    const blockhash = await context.connection.getLatestBlockhash()
-    const msg = MessageV0.compile({
-      payerKey: RANDOM_FEE_PAYER,
-      instructions: context.instructions,
-      recentBlockhash: blockhash.blockhash,
-    })
-    const tx = new VersionedTransaction(msg)
-    const result = await context.connection.simulateTransaction(tx, {
-      sigVerify: false,
-      replaceRecentBlockhash: true,
-    })
-    return { logMessages: result.value.logs ?? undefined }
+    const transaction = compileTransaction(
+      buildV0Message(
+        context.lookupInstructions ?? context.instructions,
+        latestBlockhash,
+      ),
+    )
+    const result = await context.rpc
+      .simulateTransaction(getBase64EncodedWireTransaction(transaction), {
+        commitment: COMMITMENT,
+        encoding: 'base64',
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+      })
+      .send()
+    if (result.value.err) {
+      console.warn('Simulation error:', result.value.err)
+    }
+    return result.value.logs ?? undefined
   } catch (e) {
     console.warn('Simulation failed:', (e as Error).message)
-    return {}
+    return undefined
   }
 }
 
@@ -650,8 +786,11 @@ async function doLogTransactionContext(
   onProgress: (output: string) => void,
 ): Promise<string> {
   console.log('Transaction type: ' + context.type)
+  const { value: latestBlockhash } = await context.rpc
+    .getLatestBlockhash({ commitment: COMMITMENT })
+    .send()
   const { legacyBase64, version0Base64, version0Base58 } =
-    await asDumpTransactionMessage(context)
+    asDumpTransactionMessage(context.instructions, latestBlockhash)
 
   let output = ''
   // --- LEGACY BASE 64
@@ -679,21 +818,20 @@ async function doLogTransactionContext(
   for (const ix of context.instructions) {
     output += '<p><code>' + serializeInstructionToBase64(ix) + '</code></p>'
   }
+  if (context.config) {
+    output += '<h4>Transaction config (v1 message, SIMD-0385):</h4>'
+    output +=
+      '<p><pre><code>' + toYamlHtml(context.config) + '</code></pre></p>'
+  }
   output += `<h4>Transaction ${context.type} (YAML format):</h4>`
-  output +=
-    '<p><pre><code>' +
-    escapeHtml(YAML.stringify(context.txData, replacer).trimEnd()) +
-    '</code></pre></p>'
+  output += '<p><pre><code>' + toYamlHtml(context.txData) + '</code></pre></p>'
 
   // For non-chain paths, try simulation to get logs
   if (context.type !== 'from-chain' && !context.logMessages) {
-    const simResult = await simulateForContext(context)
-    if (simResult.logMessages) {
-      context.logMessages = simResult.logMessages
-    }
+    context.logMessages = await simulateForContext(context, latestBlockhash)
   }
 
-  const parsedExplorerKit = await parseTransactionByExplorerKit(context)
+  const parsed = await parseTransactionInstructions(context)
   let logs = ''
   if (context.logMessages && context.logMessages.length > 0) {
     logs +=
@@ -706,31 +844,24 @@ async function doLogTransactionContext(
     output +
     '<h4>Parsed:</h4>' +
     '<p><pre><code>' +
-    escapeHtml(
-      YAML.stringify(parsedExplorerKit, replacer, {
-        aliasDuplicateObjects: false,
-      }).trimEnd(),
-    ) +
+    toYamlHtml(parsed) +
     '</code></pre></p>' +
     logs
 
   onProgress(render())
   await attachProgramInfo(
-    [
-      ...parsedExplorerKit,
-      ...parsedExplorerKit.flatMap(ix => ix.innerInstructions ?? []),
-    ],
-    context.connection,
+    [...parsed, ...parsed.flatMap(ix => ix.innerInstructions ?? [])],
+    programInfoRpc(context.rpc),
   )
   return render()
 }
 
 async function attachProgramInfo(
-  parsed: ExplorerKitData[],
-  connection: Connection,
+  parsed: ParsedData[],
+  rpc: ProgramInfoRpc,
 ): Promise<void> {
   const infos = await getProgramInfos(
-    connection,
+    rpc,
     parsed.map(item => item.programId),
     AbortSignal.timeout(PROGRAM_INFO_DEADLINE_MS),
   )
@@ -743,326 +874,110 @@ function getHref(hostname: string, message: string) {
   return `<a style="font-size: 80%;" target="_blank" href="${hostname}?message=${encodeURIComponent(message)}">${hostname}</a>`
 }
 
-function toTransactionInstruction(
-  instructionData: InstructionData,
-): TransactionInstruction {
-  return new TransactionInstruction({
-    keys: instructionData.accounts,
-    programId: instructionData.programId,
-    data: Buffer.from(instructionData.data),
-  })
-}
-
 /**
  * Helper function to print instruction in base64 format
  * that's not for SPL Gov multisig(!) but it can be used to get the txn parsed
  * by the Solana transaction inspector
  */
-export async function asDumpTransactionMessage(
-  context: TransactionContext,
-): Promise<{
+export function asDumpTransactionMessage(
+  instructions: ParsableInstruction[],
+  latestBlockhash: LatestBlockhash,
+): {
   legacyBase64: string
   version0Base64: string
   version0Base58: string
-}> {
-  const iXes = context.instructions
-  const blockhash = await context.connection.getLatestBlockhash()
-
+} {
+  const encoder = getCompiledTransactionMessageEncoder()
   // usable at https://anchor.so/tx/inspector or https://tribeca.so/tx/inspector
-  const legacyTransaction = new Transaction({
-    feePayer: RANDOM_FEE_PAYER,
-    blockhash: blockhash.blockhash,
-    lastValidBlockHeight: blockhash.lastValidBlockHeight,
-  }).add(...iXes)
-  const legacyBase64 = legacyTransaction.serializeMessage().toString('base64')
-
+  const legacyBytes = encoder.encode(
+    compileTransactionMessage(
+      buildLegacyMessage(instructions, latestBlockhash),
+    ),
+  )
   // usable at https://explorer.solana.com/tx/inspector
-  const msg = MessageV0.compile({
-    payerKey: RANDOM_FEE_PAYER,
-    instructions: iXes,
-    recentBlockhash: blockhash.blockhash,
-  })
-  // const versionedTransaction = new VersionedTransaction(msg)
-  const version0Base64 = Buffer.from(msg.serialize()).toString('base64')
-  const version0Base58 = base58.encode(msg.serialize()).toString()
-
-  return { legacyBase64, version0Base64, version0Base58 }
-}
-
-export async function anchorIdlAddress(
-  programAddress: PublicKey,
-): Promise<PublicKey> {
-  const [pdaProgramAddress] = PublicKey.findProgramAddressSync(
-    [],
-    programAddress,
+  const version0Bytes = encoder.encode(
+    compileTransactionMessage(buildV0Message(instructions, latestBlockhash)),
   )
-  const seedAddress = await PublicKey.createWithSeed(
-    pdaProgramAddress,
-    'anchor:idl',
-    programAddress,
-  )
-  return seedAddress
-}
-
-export async function getAnchorIdl(
-  connection: Connection,
-  programAddress: PublicKey,
-): Promise<string | null> {
-  // Try old format: anchor:idl seed-based address
-  const idlAddress = await anchorIdlAddress(programAddress)
-  const accountInfo = await connection.getAccountInfo(idlAddress)
-  if (accountInfo !== null) {
-    try {
-      const idlAccount = decodeIdlAccount(accountInfo.data.slice(8)) // chop off discriminator
-      const inflatedIdl = inflate(idlAccount.data)
-      const idlString = utf8.decode(inflatedIdl)
-      console.debug('Anchor IDL found (old format):', idlAddress.toBase58())
-      return JSON.parse(idlString)
-    } catch (e) {
-      console.warn(
-        `Cannot decode anchor IDL ${idlAddress.toBase58()} for program: ${programAddress.toBase58()}`,
-        e,
-      )
-    }
-  }
-
-  // Try new format: Program Metadata program (Anchor 0.31+)
-  const pmpAddress = programMetadataAddress(programAddress, 'idl')
-  const pmpInfo = await connection.getAccountInfo(pmpAddress)
-  if (pmpInfo !== null) {
-    try {
-      const idlString = decodeProgramMetadata(pmpInfo.data)
-      if (idlString === undefined) {
-        throw new Error('Program Metadata account data cannot be decoded')
-      }
-      console.debug('Anchor IDL found (PMP format):', pmpAddress.toBase58())
-      return JSON.parse(idlString)
-    } catch (e) {
-      console.warn(
-        `Cannot decode PMP IDL ${pmpAddress.toBase58()} for program: ${programAddress.toBase58()}`,
-        e,
-      )
-    }
-  }
-
-  console.warn(
-    `No on-chain IDL found for program: ${programAddress.toBase58()}`,
-  )
-  return null
-}
-
-async function getSlotOrDefault(connection: Connection): Promise<number> {
-  try {
-    return await connection.getSlot(COMMITMENT)
-  } catch {
-    const slot = 273_134_000 // slot at date: 2024-06-24
-    console.warn(
-      `Cannot get slot from cluster: ${connection.rpcEndpoint}, ` +
-        `using some recent slot ${slot} as default slot`,
-    )
-    return slot
+  return {
+    legacyBase64: base64String.decode(legacyBytes),
+    version0Base64: base64String.decode(version0Bytes),
+    version0Base58: base58String.decode(version0Bytes),
   }
 }
 
-async function loadIdl(
-  connection: Connection,
-  programId: string,
-  slot: number,
-): Promise<IdlItem | null> {
-  let repoMap: Map<string, any> | undefined = undefined
-  try {
-    const anchorIdl = await getAnchorIdl(connection, new PublicKey(programId))
-    if (anchorIdl !== null) {
-      repoMap = addIdlToMap(new Map(), programId, anchorIdl, 0)
-    }
-  } catch (e) {
-    console.warn(
-      `Cannot load anchor IDL for program: ${programId} from cluster: ${connection.rpcEndpoint}`,
-      e,
-    )
-  }
-  const localIdl = LOCAL_IDL_REGISTRY.get(programId)
-  if (localIdl) {
-    repoMap = addIdlToMap(repoMap ?? new Map(), programId, localIdl, 0)
-  }
-  try {
-    const idl = await getProgramIdl(programId, { slotContext: slot }, repoMap)
-    if (idl) {
-      console.log(`ExplorerKit found IDL for: ${programId} [${idl.idlType}]`)
-    }
-    return idl
-  } catch (e) {
-    console.warn(`Cannot load IDL for program: ${programId}`, e)
-    return null
+function toParsedData(
+  ix: ParsableInstruction,
+  root: Parameters<typeof parseOneInstruction>[1],
+): ParsedData {
+  const { name, data, accounts } = parseOneInstruction(ix, root)
+  return {
+    programId: ix.programAddress,
+    program: PROGRAM_INFO_LOADING,
+    name,
+    data,
+    accounts,
   }
 }
 
-function getIdl(
-  cache: IdlCache,
-  connection: Connection,
-  programId: string,
-  slot: number,
-): Promise<IdlItem | null> {
-  let idl = cache.get(programId)
-  if (idl === undefined) {
-    idl = loadIdl(connection, programId, slot)
-    cache.set(programId, idl)
-  }
-  return idl
-}
-
-function parseOneInstruction(
-  ix: TransactionInstruction,
-  idl: IdlItem | null,
-): { name: string | undefined; data: any } {
-  const programId = ix.programId.toBase58()
-  if (idl) {
-    try {
-      const parser = new SolanaFMParser(idl, programId)
-      const instructionParser = parser.createParser(ParserType.INSTRUCTION)
-      if (instructionParser && checkIfInstructionParser(instructionParser)) {
-        const parsed = instructionParser.parseInstructions(
-          base58.encode(ix.data),
-          ix.keys.map(k => k.pubkey.toBase58()),
-        )
-        if (parsed) {
-          return { name: parsed.name, data: parsed.data }
-        }
-      }
-    } catch (e) {
-      console.warn(
-        `Cannot parse instruction of program: ${programId} via SolanaFM parser`,
-        e,
-      )
-    }
-  }
-  // Fallback: detect Anchor built-in IDL management instructions (not in any IDL)
-  const anchorIdlParsed = tryParseAnchorIdlInstruction(ix)
-  if (anchorIdlParsed) {
-    return anchorIdlParsed
-  }
-  return { name: undefined, data: 'failed to parse' }
-}
-
-// Anchor IDL_IX_TAG: 0x0a69e9a778bcf440 (little-endian)
-const ANCHOR_IDL_IX_TAG = Buffer.from([
-  0x40, 0xf4, 0xbc, 0x78, 0xa7, 0xe9, 0x69, 0x0a,
-])
-const ANCHOR_IDL_VARIANTS = [
-  'IdlCreate',
-  'IdlCreateBuffer',
-  'IdlWrite',
-  'IdlSetBuffer',
-  'IdlSetAuthority',
-  'IdlClose',
-  'IdlResize',
-]
-
-function tryParseAnchorIdlInstruction(
-  ix: TransactionInstruction,
-): { name: string; data: any } | null {
-  if (ix.data.length < 9) return null
-  const tag = Buffer.from(ix.data.slice(0, 8))
-  if (!tag.equals(ANCHOR_IDL_IX_TAG)) return null
-  const variant = ix.data[8]
-  const name = ANCHOR_IDL_VARIANTS[variant] ?? `IdlUnknown(${variant})`
-  const accounts: Record<string, string> = {}
-  ix.keys.forEach((k, i) => {
-    accounts[`account_${i}`] = k.pubkey.toBase58()
-  })
-  return { name, data: accounts }
-}
-
-export async function parseTransactionByExplorerKit(
+export async function parseTransactionInstructions(
   context: TransactionContext,
-): Promise<ExplorerKitTransactionData[]> {
-  const result: ExplorerKitTransactionData[] = []
+): Promise<ParsedTransactionData[]> {
+  const result: ParsedTransactionData[] = []
   const idlCache: IdlCache = new Map()
-  const slot = await getSlotOrDefault(context.connection)
-  let ixNumber = 0
+  const rootOf = (ix: ParsableInstruction) =>
+    getRootNode(idlCache, context.rpc, ix.programAddress)
 
-  for (const ix of context.instructions) {
-    ixNumber++
-    const programId = ix.programId.toBase58()
-    const parsed = parseOneInstruction(
-      ix,
-      await getIdl(idlCache, context.connection, programId, slot),
-    )
-
+  for (const [i, ix] of context.instructions.entries()) {
+    const parsed = toParsedData(ix, await rootOf(ix))
     // Parse inner CPI instructions for this top-level instruction
-    const innerGroup = context.innerInstructions?.find(
-      g => g.index === ixNumber - 1,
-    )
-    let parsedInner: ExplorerKitData[] | undefined = undefined
+    const innerGroup = context.innerInstructions?.find(g => g.index === i)
+    let innerInstructions: ParsedData[] | undefined = undefined
     if (innerGroup && innerGroup.instructions.length > 0) {
-      parsedInner = []
+      innerInstructions = []
       for (const innerIx of innerGroup.instructions) {
-        const innerProgramId = innerIx.programId.toBase58()
-        const innerParsed = parseOneInstruction(
-          innerIx,
-          await getIdl(idlCache, context.connection, innerProgramId, slot),
-        )
-        parsedInner.push({
-          programId: innerProgramId,
-          program: PROGRAM_INFO_LOADING,
-          name: innerParsed.name,
-          data: innerParsed.data,
-        })
+        innerInstructions.push(toParsedData(innerIx, await rootOf(innerIx)))
       }
     }
-
+    const { programId, program, ...rest } = parsed
     result.push({
       programId,
-      program: PROGRAM_INFO_LOADING,
-      ixNumber,
-      name: parsed.name,
-      data: parsed.data,
-      innerInstructions: parsedInner,
+      program,
+      ixNumber: i + 1,
+      ...rest,
+      innerInstructions,
     })
   }
   return result
 }
 
-export function parseEventByExplorerKit({
-  programId,
-  data,
-  idl,
-}: EventContext): ExplorerKitData {
-  // Checks if SFMIdlItem is defined, if not you will not be able to initialize the parser layout
-  let parsedEvent: ParserOutput | null = null
-  if (idl) {
-    const parser = new SolanaFMParser(idl, programId)
-    const eventParser = parser.createParser(ParserType.EVENT)
-    if (eventParser && checkIfEventParser(eventParser)) {
-      parsedEvent = eventParser.parseEvents(data)
-    }
+function asCodamaOption(
+  value: unknown,
+): { some: boolean; value?: unknown } | undefined {
+  if (typeof value !== 'object' || value === null) {
+    return undefined
   }
-
-  let result: ExplorerKitData
-  if (parsedEvent !== null) {
-    result = { programId, name: parsedEvent.name, data: parsedEvent.data }
-  } else {
-    result = { programId, name: undefined, data: 'Failed to load and parse' }
-  }
-  return result
+  const record = value as Record<string, unknown>
+  const kind = record['__option']
+  return kind === 'Some' || kind === 'None'
+    ? { some: kind === 'Some', value: record.value }
+    : undefined
 }
+
+const CODAMA_BYTES_ENCODINGS: unknown[] = ['base16', 'base58', 'base64', 'utf8']
 
 /**
  * Helper function to print better in YAML.
  */
 export function replacer(key: unknown, value: unknown): unknown {
-  if (value instanceof BN) {
-    try {
-      return (value as BN).toNumber()
-    } catch (_e) {
-      return (value as BN).toString()
-    }
+  if (typeof value === 'bigint') {
+    return value >= Number.MIN_SAFE_INTEGER && value <= Number.MAX_SAFE_INTEGER
+      ? Number(value)
+      : value.toString()
   }
-  if (value instanceof Keypair) {
-    value = value.publicKey
-  }
-  if (value instanceof PublicKey) {
-    return value.toBase58()
+  const option = asCodamaOption(value)
+  if (option) {
+    // Codama option: None -> null, Some(x) -> x
+    return option.some ? option.value : null
   }
   if (
     typeof key === 'string' &&
@@ -1071,26 +986,32 @@ export function replacer(key: unknown, value: unknown): unknown {
   ) {
     return [value.length]
   }
-  if (value instanceof Buffer) {
-    return value.toString('base64')
+  if (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    CODAMA_BYTES_ENCODINGS.includes(value[0]) &&
+    typeof value[1] === 'string'
+  ) {
+    // Codama bytes value: [encoding, data]
+    return value[1]
   }
   if (value instanceof Uint8Array) {
-    return Buffer.from(value).toString('base64')
+    return base64String.decode(value)
   }
   if (
-    value instanceof Array &&
     Array.isArray(value) &&
+    value.length > 0 &&
     value.every(item => typeof item === 'number')
   ) {
-    return Buffer.from(value).toString('base64')
+    return base64String.decode(Uint8Array.from(value))
   }
   return value
 }
 
-function decode64(data: string): Buffer {
-  return Buffer.from(base64.toByteArray(data))
+function decode64(data: string): Uint8Array {
+  return new Uint8Array(base64Bytes.encode(data))
 }
 
-function decode58(data: string): Buffer {
-  return Buffer.from(base58.decode(data))
+function decode58(data: string): Uint8Array {
+  return new Uint8Array(base58Bytes.encode(data))
 }
