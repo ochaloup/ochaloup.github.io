@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
 import { mock, test } from 'node:test'
 
-import { PublicKey } from '@solana/web3.js'
-import base58 from 'bs58'
+import {
+  address,
+  getAddressDecoder,
+  getAddressEncoder,
+  getBase58Decoder,
+} from '@solana/kit'
 import { Deflate, deflate } from 'pako'
 
 import {
@@ -22,12 +26,19 @@ import {
   toVerifiedBuild,
 } from './programInfo.ts'
 
-import type { Connection } from '@solana/web3.js'
+import type { DataSlice, ProgramInfoRpc } from './programInfo.ts'
+import type { Address } from '@solana/kit'
 
-const PROGRAM_DATA = new PublicKey(
-  '4PQH9YmfuKrVyZaibkLYpJZPv2FPaybhq2GAuBcWMSBf',
-)
-const AUTHORITY = new PublicKey('551FBXSXdhcRDDkdcb3ThDRg84Mwe5Zs6YjJ1EEoyzBp')
+const base58 = {
+  encode: (bytes: Uint8Array) => getBase58Decoder().decode(bytes),
+}
+
+function bytes(account: Address): Buffer {
+  return Buffer.from(getAddressEncoder().encode(account))
+}
+
+const PROGRAM_DATA = address('4PQH9YmfuKrVyZaibkLYpJZPv2FPaybhq2GAuBcWMSBf')
+const AUTHORITY = address('551FBXSXdhcRDDkdcb3ThDRg84Mwe5Zs6YjJ1EEoyzBp')
 
 function u16le(n: number): Buffer {
   const buf = Buffer.alloc(2)
@@ -52,12 +63,12 @@ function programDataHeader(authorityTag: number): Buffer {
     u32le(3),
     u64le(433290841),
     Buffer.from([authorityTag]),
-    AUTHORITY.toBuffer(),
+    bytes(AUTHORITY),
   ])
 }
 
 function loaderV4Header(slot: number, status: number): Buffer {
-  return Buffer.concat([u64le(slot), AUTHORITY.toBuffer(), u64le(status)])
+  return Buffer.concat([u64le(slot), bytes(AUTHORITY), u64le(status)])
 }
 
 const SECURITY_TXT_BEGIN = Buffer.from('=======BEGIN SECURITY.TXT V1=======\0')
@@ -122,18 +133,18 @@ const FIXTURE_RODATA = {
 const FIXTURE_SHSTRTAB_LENGTH = '\0.text\0.rodata\0.shstrtab\0'.length
 
 test('parseProgramAccount reads the programdata address', () => {
-  const data = Buffer.concat([u32le(2), PROGRAM_DATA.toBuffer()])
-  assert.equal(parseProgramAccount(data), PROGRAM_DATA.toBase58())
+  const data = Buffer.concat([u32le(2), bytes(PROGRAM_DATA)])
+  assert.equal(parseProgramAccount(data), PROGRAM_DATA)
 })
 
 test('parseProgramAccount rejects other states and short data', () => {
   assert.equal(
-    parseProgramAccount(Buffer.concat([u32le(1), PROGRAM_DATA.toBuffer()])),
+    parseProgramAccount(Buffer.concat([u32le(1), bytes(PROGRAM_DATA)])),
     undefined,
   )
   assert.equal(
     parseProgramAccount(
-      Buffer.concat([u32le(2), PROGRAM_DATA.toBuffer()]).subarray(0, 35),
+      Buffer.concat([u32le(2), bytes(PROGRAM_DATA)]).subarray(0, 35),
     ),
     undefined,
   )
@@ -142,7 +153,7 @@ test('parseProgramAccount rejects other states and short data', () => {
 test('parseProgramDataHeader reads slot and authority', () => {
   assert.deepEqual(
     parseProgramDataHeader(Buffer.concat([programDataHeader(1), u64le(0)])),
-    { lastDeploySlot: 433290841, upgradeAuthority: AUTHORITY.toBase58() },
+    { lastDeploySlot: 433290841, upgradeAuthority: AUTHORITY },
   )
   assert.deepEqual(parseProgramDataHeader(programDataHeader(0)), {
     lastDeploySlot: 433290841,
@@ -163,7 +174,7 @@ test('parseProgramDataHeader rejects other states and short data', () => {
 test('parseLoaderV4Header reads slot and authority by status', () => {
   const deployed = {
     lastDeploySlot: 431987340,
-    upgradeAuthority: AUTHORITY.toBase58(),
+    upgradeAuthority: AUTHORITY,
   }
   assert.deepEqual(
     parseLoaderV4Header(
@@ -276,9 +287,7 @@ test('parseSectionHeaders and findSection handle truncated data', () => {
   assert.equal(findSection(sections, Buffer.from('\0.rodata\0'), ''), undefined)
 })
 
-const SECURITY_PROGRAM = new PublicKey(
-  '4X79YRjz9KNMhdjdxXg2ZNTS3YnMGYdwJkBHnezMJwr3',
-)
+const SECURITY_PROGRAM = address('4X79YRjz9KNMhdjdxXg2ZNTS3YnMGYdwJkBHnezMJwr3')
 const SECURITY_PDA = '13Pko8Hbdp5ceaibfFw1BLRJZagXdHVhDWBhBGaXyFuG'
 const SECURITY_PDA_DATA = Buffer.from(
   'AjRJb5BEycKIjrBuYiLzP6UeoS3HGC5DV0zCSfPAeYr8aUZW+aWnpon3XqnV65yqkYOIKBqoFVxs+2ulZ+5UxgMBAXNlY3VyaXR5AAAAAAAAAAABAgEA8QAAAAAAAAAAeJydkEFLAzEQhe/9FWHP7qZ43JOlCPakdC3iaZnNjmkkuxNmEqWI/91uokKvvQXm5X0f72ulVAVpdJFYqlZVD+AH4rm6WQ5CiQ32jB5BcDmDMShSG5ojk68/1s1ts74IGxpz8hhjkFZr6+IxDY2hSacgbkSS/0ct5GGGmj9BR0bUE7hZBybLMIm+hBVKYHxDZhz780+bwGLWxl/jQN6Z0zX8wdNQ+N399rDfPb8201hKFwEwMYPOCR+pFTSJXTzdlarG2j89ekcT+8T+ConSMcOUFzzkgHrsVJcTav+yadUmj6K2ZRT1VMaqVt8/0o+cKg==',
@@ -304,16 +313,16 @@ function pmpAccount(
   return Buffer.concat([header, payload])
 }
 
-test('programMetadataAddress derives the canonical PDA', () => {
+test('programMetadataAddress derives the canonical PDA', async () => {
   assert.equal(
-    programMetadataAddress(
-      new PublicKey('ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S'),
+    await programMetadataAddress(
+      address('ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S'),
       'idl',
-    ).toBase58(),
+    ),
     '9zzVPVwZojagC4mBCMrTi17Zu9KvXKoTvqnBL1vxYDyM',
   )
   assert.equal(
-    programMetadataAddress(SECURITY_PROGRAM, 'security').toBase58(),
+    await programMetadataAddress(SECURITY_PROGRAM, 'security'),
     SECURITY_PDA,
   )
 })
@@ -341,10 +350,10 @@ test('decodeProgramMetadata decodes compression and encodings', () => {
     decodeProgramMetadata(pmpAccount(raw, { encoding: 3 })),
     raw.toString('base64'),
   )
-  const external = SECURITY_PROGRAM.toBuffer()
+  const external = bytes(SECURITY_PROGRAM)
   assert.equal(
     decodeProgramMetadata(pmpAccount(external, { dataSource: 2 })),
-    SECURITY_PROGRAM.toBase58(),
+    SECURITY_PROGRAM,
   )
 })
 
@@ -431,7 +440,7 @@ function plain(value: unknown): unknown {
 test('composeProgramInfo orders keys and drops missing parts', () => {
   const info = composeProgramInfo({
     loader: BPF_LOADER_UPGRADEABLE_ID,
-    programData: PROGRAM_DATA.toBase58(),
+    programData: PROGRAM_DATA,
     deploy: { lastDeploySlot: 1, upgradeAuthority: null },
     securityTxt: { name: 'X', projectUrl: 'https://x' },
     metadata: { name: 'M' },
@@ -456,7 +465,7 @@ test('composeProgramInfo orders keys and drops missing parts', () => {
 test('composeProgramInfo keeps on-chain facts over security.txt', () => {
   const info = composeProgramInfo({
     loader: BPF_LOADER_UPGRADEABLE_ID,
-    programData: PROGRAM_DATA.toBase58(),
+    programData: PROGRAM_DATA,
     deploy: { lastDeploySlot: 1, upgradeAuthority: null },
     securityTxt: {
       name: 'X',
@@ -472,7 +481,7 @@ test('composeProgramInfo keeps on-chain facts over security.txt', () => {
   assert.deepEqual(plain(info), {
     name: 'X',
     loader: BPF_LOADER_UPGRADEABLE_ID,
-    programData: PROGRAM_DATA.toBase58(),
+    programData: PROGRAM_DATA,
     upgradeAuthority: null,
     lastDeploySlot: 1,
     policy: 'https://x',
@@ -481,9 +490,8 @@ test('composeProgramInfo keeps on-chain facts over security.txt', () => {
 
 type FakeAccount = { owner: string; data: Buffer }
 type FetchMock = { mock: { callCount: () => number } }
-type DataSlice = { offset: number; length: number }
 type Call = {
-  method: 'getAccountInfo' | 'getMultipleAccountsInfo'
+  method: 'getAccount' | 'getMultipleAccounts'
   pubkeys: string[]
   dataSlice?: DataSlice
 }
@@ -503,8 +511,8 @@ function fakeConnection(
 ) {
   const calls: Call[] = []
   const stats = { inFlight: 0, maxInFlight: 0 }
-  const read = (pubkey: PublicKey, dataSlice?: DataSlice) => {
-    const account = accounts.get(pubkey.toBase58())
+  const read = (pubkey: Address, dataSlice?: DataSlice) => {
+    const account = accounts.get(pubkey)
     if (account === undefined) {
       return null
     }
@@ -514,51 +522,32 @@ function fakeConnection(
           dataSlice.offset + dataSlice.length,
         )
       : account.data
-    return {
-      owner: new PublicKey(account.owner),
-      data,
-      executable: false,
-      lamports: 0,
-    }
+    return { owner: account.owner, data }
   }
   const connection = {
     getGenesisHash: () => Promise.resolve(genesisHash),
-    getAccountInfo: async (
-      pubkey: PublicKey,
-      config?: { dataSlice?: DataSlice },
-    ) => {
-      calls.push({
-        method: 'getAccountInfo',
-        pubkeys: [pubkey.toBase58()],
-        dataSlice: config?.dataSlice,
-      })
+    getAccount: async (pubkey: Address, dataSlice?: DataSlice) => {
+      calls.push({ method: 'getAccount', pubkeys: [pubkey], dataSlice })
       stats.inFlight++
       stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight)
       await sleep(singleDelayMs)
       stats.inFlight--
-      return read(pubkey, config?.dataSlice)
+      return read(pubkey, dataSlice)
     },
-    getMultipleAccountsInfo: (
-      pubkeys: PublicKey[],
-      config?: { dataSlice?: DataSlice },
-    ) => {
-      calls.push({
-        method: 'getMultipleAccountsInfo',
-        pubkeys: pubkeys.map(k => k.toBase58()),
-        dataSlice: config?.dataSlice,
-      })
-      return Promise.resolve(pubkeys.map(k => read(k, config?.dataSlice)))
+    getMultipleAccounts: (pubkeys: Address[], dataSlice?: DataSlice) => {
+      calls.push({ method: 'getMultipleAccounts', pubkeys, dataSlice })
+      return Promise.resolve(pubkeys.map(k => read(k, dataSlice)))
     },
-  } as unknown as Connection
+  } satisfies ProgramInfoRpc
   return { connection, calls, stats }
 }
 
-async function loadOne(connection: Connection, id: string) {
+async function loadOne(connection: ProgramInfoRpc, id: string) {
   return (await getProgramInfos(connection, [id], NO_DEADLINE)).get(id)
 }
 
-function key(n: number): PublicKey {
-  return new PublicKey(Buffer.alloc(32, n))
+function key(n: number): Address {
+  return getAddressDecoder().decode(Buffer.alloc(32, n))
 }
 
 function stubFetch(status: number, body: unknown = null) {
@@ -582,10 +571,10 @@ const TRUNCATED = key(7)
 const TRUNCATED_DATA = key(8)
 const TOKEN = key(9)
 
-function programAccount(programData: PublicKey): FakeAccount {
+function programAccount(programData: Address): FakeAccount {
   return {
     owner: BPF_LOADER_UPGRADEABLE_ID,
-    data: Buffer.concat([u32le(2), programData.toBuffer()]),
+    data: Buffer.concat([u32le(2), bytes(programData)]),
   }
 }
 
@@ -597,38 +586,38 @@ function programDataAccount(elf: Buffer): FakeAccount {
 }
 
 const ACCOUNTS = new Map<string, FakeAccount>([
-  [UPGRADEABLE.toBase58(), programAccount(UPGRADEABLE_DATA)],
-  [UPGRADEABLE_DATA.toBase58(), programDataAccount(ELF)],
+  [UPGRADEABLE, programAccount(UPGRADEABLE_DATA)],
+  [UPGRADEABLE_DATA, programDataAccount(ELF)],
   [
-    programMetadataAddress(UPGRADEABLE, 'security').toBase58(),
+    await programMetadataAddress(UPGRADEABLE, 'security'),
     {
       owner: 'ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S',
       data: pmpAccount(Buffer.from('{"name":"Meta"}')),
     },
   ],
   [
-    V4.toBase58(),
+    V4,
     { owner: LOADER_V4_ID, data: Buffer.concat([loaderV4Header(7, 1), ELF]) },
   ],
   [
-    V4_FINAL.toBase58(),
+    V4_FINAL,
     { owner: LOADER_V4_ID, data: Buffer.concat([loaderV4Header(7, 2), ELF]) },
   ],
-  [NO_RODATA.toBase58(), programAccount(NO_RODATA_DATA)],
-  [NO_RODATA_DATA.toBase58(), programDataAccount(buildElf([FIXTURE_TEXT]))],
-  [TRUNCATED.toBase58(), programAccount(TRUNCATED_DATA)],
-  [TRUNCATED_DATA.toBase58(), programDataAccount(ELF.subarray(0, SHOFF + 10))],
-  [TOKEN.toBase58(), { owner: TOKEN_LOADER, data: Buffer.alloc(10) }],
+  [NO_RODATA, programAccount(NO_RODATA_DATA)],
+  [NO_RODATA_DATA, programDataAccount(buildElf([FIXTURE_TEXT]))],
+  [TRUNCATED, programAccount(TRUNCATED_DATA)],
+  [TRUNCATED_DATA, programDataAccount(ELF.subarray(0, SHOFF + 10))],
+  [TOKEN, { owner: TOKEN_LOADER, data: Buffer.alloc(10) }],
 ])
 
 const DEPLOYED = {
-  upgradeAuthority: AUTHORITY.toBase58(),
+  upgradeAuthority: AUTHORITY,
   lastDeploySlot: 433290841,
 }
 
-function singleCalls(calls: Call[], account: PublicKey) {
+function singleCalls(calls: Call[], account: Address) {
   return calls.filter(
-    c => c.method === 'getAccountInfo' && c.pubkeys[0] === account.toBase58(),
+    c => c.method === 'getAccount' && c.pubkeys[0] === account,
   )
 }
 
@@ -636,10 +625,10 @@ test('getProgramInfos reads an upgradeable program with small slices', async t =
   t.after(() => mock.restoreAll())
   stubFetch(200, OTTERSEC_STATUS)
   const { connection, calls } = fakeConnection(ACCOUNTS)
-  assert.deepEqual(plain(await loadOne(connection, UPGRADEABLE.toBase58())), {
+  assert.deepEqual(plain(await loadOne(connection, UPGRADEABLE)), {
     name: 'Fixture',
     loader: BPF_LOADER_UPGRADEABLE_ID,
-    programData: UPGRADEABLE_DATA.toBase58(),
+    programData: UPGRADEABLE_DATA,
     ...DEPLOYED,
     projectUrl: 'https://x',
     metadata: { name: 'Meta' },
@@ -648,11 +637,11 @@ test('getProgramInfos reads an upgradeable program with small slices', async t =
   assert.equal(calls.length, 6)
   assert.deepEqual(
     calls.filter(c => c.dataSlice === undefined).map(c => c.pubkeys),
-    [[programMetadataAddress(UPGRADEABLE, 'security').toBase58()]],
+    [[await programMetadataAddress(UPGRADEABLE, 'security')]],
   )
   assert.deepEqual(
     calls
-      .filter(c => c.pubkeys.includes(UPGRADEABLE_DATA.toBase58()))
+      .filter(c => c.pubkeys.includes(UPGRADEABLE_DATA))
       .map(c => c.dataSlice?.offset),
     [0, 45 + SHOFF, 45 + SHSTRTAB_OFFSET, 45 + RODATA_OFFSET],
   )
@@ -665,7 +654,7 @@ test('getProgramInfos skips OtterSec outside mainnet', async t => {
   const { connection } = fakeConnection(ACCOUNTS, {
     genesisHash: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
   })
-  const info = await loadOne(connection, UPGRADEABLE.toBase58())
+  const info = await loadOne(connection, UPGRADEABLE)
   assert.equal(info?.verifiedBuild, undefined)
   assert.equal(info?.name, 'Fixture')
   assert.equal((globalThis.fetch as unknown as FetchMock).mock.callCount(), 0)
@@ -675,10 +664,10 @@ test('getProgramInfos reads a loader-v4 program from its own account', async t =
   t.after(() => mock.restoreAll())
   stubFetch(404)
   const { connection, calls } = fakeConnection(ACCOUNTS)
-  assert.deepEqual(plain(await loadOne(connection, V4.toBase58())), {
+  assert.deepEqual(plain(await loadOne(connection, V4)), {
     name: 'Fixture',
     loader: LOADER_V4_ID,
-    upgradeAuthority: AUTHORITY.toBase58(),
+    upgradeAuthority: AUTHORITY,
     lastDeploySlot: 7,
     projectUrl: 'https://x',
   })
@@ -687,7 +676,7 @@ test('getProgramInfos reads a loader-v4 program from its own account', async t =
     singleCalls(calls, V4).map(c => c.dataSlice?.offset),
     [48 + SHOFF, 48 + SHSTRTAB_OFFSET, 48 + RODATA_OFFSET],
   )
-  const finalized = await loadOne(connection, V4_FINAL.toBase58())
+  const finalized = await loadOne(connection, V4_FINAL)
   assert.equal(finalized?.upgradeAuthority, null)
 })
 
@@ -695,15 +684,15 @@ test('getProgramInfos keeps deploy info without security.txt', async t => {
   t.after(() => mock.restoreAll())
   stubFetch(404)
   const { connection, calls } = fakeConnection(ACCOUNTS)
-  assert.deepEqual(plain(await loadOne(connection, NO_RODATA.toBase58())), {
+  assert.deepEqual(plain(await loadOne(connection, NO_RODATA)), {
     loader: BPF_LOADER_UPGRADEABLE_ID,
-    programData: NO_RODATA_DATA.toBase58(),
+    programData: NO_RODATA_DATA,
     ...DEPLOYED,
   })
   assert.equal(calls.length, 5)
-  assert.deepEqual(plain(await loadOne(connection, TRUNCATED.toBase58())), {
+  assert.deepEqual(plain(await loadOne(connection, TRUNCATED)), {
     loader: BPF_LOADER_UPGRADEABLE_ID,
-    programData: TRUNCATED_DATA.toBase58(),
+    programData: TRUNCATED_DATA,
     ...DEPLOYED,
   })
 })
@@ -712,7 +701,7 @@ test('getProgramInfos shows only the loader of other programs', async t => {
   t.after(() => mock.restoreAll())
   stubFetch(404)
   const { connection, calls } = fakeConnection(ACCOUNTS)
-  assert.deepEqual(plain(await loadOne(connection, TOKEN.toBase58())), {
+  assert.deepEqual(plain(await loadOne(connection, TOKEN)), {
     loader: TOKEN_LOADER,
   })
   assert.equal(calls.length, 2)
@@ -724,8 +713,8 @@ test('getProgramInfos batches account reads and walks one ELF at a time', async 
   const { connection, calls, stats } = fakeConnection(ACCOUNTS, {
     singleDelayMs: 5,
   })
-  const ids = [UPGRADEABLE, V4, TOKEN, NO_RODATA, UPGRADEABLE, key(42)].map(k =>
-    k.toBase58(),
+  const ids = [UPGRADEABLE, V4, TOKEN, NO_RODATA, UPGRADEABLE, key(42)].map(
+    k => k,
   )
   const infos = await getProgramInfos(
     connection,
@@ -734,20 +723,17 @@ test('getProgramInfos batches account reads and walks one ELF at a time', async 
   )
 
   assert.equal(infos.size, 6)
-  assert.equal(infos.get(UPGRADEABLE.toBase58())?.name, 'Fixture')
-  assert.equal(infos.get(V4.toBase58())?.name, 'Fixture')
-  assert.deepEqual(plain(infos.get(TOKEN.toBase58())), { loader: TOKEN_LOADER })
-  assert.equal(infos.get(key(42).toBase58()), undefined)
+  assert.equal(infos.get(UPGRADEABLE)?.name, 'Fixture')
+  assert.equal(infos.get(V4)?.name, 'Fixture')
+  assert.deepEqual(plain(infos.get(TOKEN)), { loader: TOKEN_LOADER })
+  assert.equal(infos.get(key(42)), undefined)
   assert.equal(infos.get('not-a-key'), undefined)
-  const batches = calls.filter(c => c.method === 'getMultipleAccountsInfo')
+  const batches = calls.filter(c => c.method === 'getMultipleAccounts')
   assert.deepEqual(
     batches.map(c => c.pubkeys.length),
     [5, 5, 2],
   )
-  assert.deepEqual(batches[2].pubkeys, [
-    UPGRADEABLE_DATA.toBase58(),
-    NO_RODATA_DATA.toBase58(),
-  ])
+  assert.deepEqual(batches[2].pubkeys, [UPGRADEABLE_DATA, NO_RODATA_DATA])
   assert.equal(stats.maxInFlight, 1)
 })
 
@@ -757,38 +743,26 @@ test('getProgramInfos stops at the deadline and keeps what it has', async t => {
   const { connection } = fakeConnection(ACCOUNTS, { singleDelayMs: 300 })
   const started = Date.now()
   const info = (
-    await getProgramInfos(
-      connection,
-      [UPGRADEABLE.toBase58()],
-      AbortSignal.timeout(50),
-    )
-  ).get(UPGRADEABLE.toBase58())
+    await getProgramInfos(connection, [UPGRADEABLE], AbortSignal.timeout(50))
+  ).get(UPGRADEABLE)
   assert.ok(Date.now() - started < 250)
   assert.deepEqual(plain(info), {
     loader: BPF_LOADER_UPGRADEABLE_ID,
-    programData: UPGRADEABLE_DATA.toBase58(),
+    programData: UPGRADEABLE_DATA,
     ...DEPLOYED,
     metadata: { name: 'Meta' },
   })
 
   const aborted = new AbortController()
   aborted.abort()
-  const none = await getProgramInfos(
-    connection,
-    [UPGRADEABLE.toBase58()],
-    aborted.signal,
-  )
-  assert.equal(none.get(UPGRADEABLE.toBase58()), undefined)
+  const none = await getProgramInfos(connection, [UPGRADEABLE], aborted.signal)
+  assert.equal(none.get(UPGRADEABLE), undefined)
 })
 
 test('getProgramInfos never rejects', async () => {
   const failing = {
-    getMultipleAccountsInfo: () => Promise.reject(new Error('rpc down')),
-  } as unknown as Connection
-  const infos = await getProgramInfos(
-    failing,
-    [UPGRADEABLE.toBase58()],
-    NO_DEADLINE,
-  )
-  assert.equal(infos.get(UPGRADEABLE.toBase58()), undefined)
+    getMultipleAccounts: () => Promise.reject(new Error('rpc down')),
+  } as unknown as ProgramInfoRpc
+  const infos = await getProgramInfos(failing, [UPGRADEABLE], NO_DEADLINE)
+  assert.equal(infos.get(UPGRADEABLE), undefined)
 })

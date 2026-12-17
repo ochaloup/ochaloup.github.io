@@ -1,8 +1,11 @@
 const path = require('path')
-const webpack = require('webpack')
 
 module.exports = {
   devtool: 'source-map',
+  optimization: {
+    // keeps the readable Solana Kit error messages, which production builds reduce to codes
+    nodeEnv: 'development',
+  },
   entry: './src/script.ts',
   output: {
     filename: 'bundle.js',
@@ -37,12 +40,4 @@ module.exports = {
       },
     ],
   },
-  plugins: [
-    // fix "process is not defined" error:
-    new webpack.ProvidePlugin({
-      process: 'process/browser.js',
-      // https://stackoverflow.com/a/71515171/187035
-      Buffer: ['buffer', 'Buffer'],
-    }),
-  ],
 }
