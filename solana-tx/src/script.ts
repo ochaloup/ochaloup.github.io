@@ -6,7 +6,7 @@ import {
   appendTransactionMessageInstructions,
   compileTransaction,
   compileTransactionMessage,
-  createSolanaRpc,
+  createSolanaRpcFromTransport,
   createTransactionMessage,
   decompileTransactionMessage,
   decompileTransactionMessageFetchingLookupTables,
@@ -23,6 +23,7 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
   signature,
 } from '@solana/kit'
+import { createHttpTransportForSolanaRpc } from '@solana/rpc-transport-http'
 import YAML from 'yaml'
 
 import {
@@ -49,6 +50,8 @@ import type {
   CompiledTransactionMessageWithLifetime,
   Instruction,
   ReadonlyUint8Array,
+  Rpc,
+  SolanaRpcApi,
   TransactionMessage,
   V1TransactionConfig,
 } from '@solana/kit'
@@ -58,7 +61,7 @@ const PROGRAM_INFO_LOADING = 'loading...'
 const PROGRAM_INFO_UNAVAILABLE = 'not available (see browser console)'
 const PROGRAM_INFO_DEADLINE_MS = 4000
 
-type SolanaRpc = ReturnType<typeof createSolanaRpc>
+type SolanaRpc = Rpc<SolanaRpcApi>
 
 type CompiledMessage = CompiledTransactionMessage &
   CompiledTransactionMessageWithLifetime
@@ -274,9 +277,15 @@ export async function deserializeEvent(document: Document) {
 
 // --------------- ALL WORK METHODS ----------------
 
+/**
+ * Kit's default transport adds a `solana-client` header, which RPCs allowing only
+ * standard CORS headers reject in the browser preflight; this transport sends none.
+ */
 function createRpc(cluster: string): SolanaRpc | string {
   try {
-    return createSolanaRpc(cluster)
+    return createSolanaRpcFromTransport(
+      createHttpTransportForSolanaRpc({ url: cluster }),
+    )
   } catch (e) {
     return doLogError(
       'Failed to connect to cluster: ' + cluster,
